@@ -30,8 +30,11 @@ import (
 	"github.com/gofiber/fiber/v2"
 	"github.com/gofiber/fiber/v2/middleware/compress"
 	"github.com/gofiber/fiber/v2/middleware/cors"
+	"database/sql"
+	"errors"
+
 	"github.com/google/uuid"
-	"github.com/redis/go-redis/v9"
+	_ "github.com/mattn/go-sqlite3"
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
 	"google.golang.org/api/drive/v3"
@@ -55,10 +58,8 @@ type Config struct {
 	RefreshToken string `json:"refresh_token"`
 	FolderID     string `json:"folder_id"`
 
-	// Redis
-	RedisAddr     string `json:"redis_addr"`
-	RedisPassword string `json:"redis_password"`
-	RedisDB       int    `json:"redis_db"`
+	// SQLite
+	SQLiteFile string `json:"sqlite_file"`
 
 	// S3
 	S3Endpoint        string `json:"s3_endpoint"`
@@ -114,45 +115,95 @@ type StorageProvider interface {
 type MetadataStore interface {
 	Save(ctx context.Context, record FileRecord) error
 	Get(ctx context.Context, id string) (FileRecord, error)
+	List(ctx context.Context, limit, offset int) ([]FileRecord, error)
 	Close() error
 }
 
+var ErrNotFound = errors.New("record not found")
+
 // Implementations
 
-// RedisMetadataStore
-type RedisMetadataStore struct {
-	client *redis.Client
+// SQLiteMetadataStore
+type SQLiteMetadataStore struct {
+	db *sql.DB
 }
 
-func NewRedisMetadataStore(config Config) *RedisMetadataStore {
-	rdb := redis.NewClient(&redis.Options{
-		Addr:     config.RedisAddr,
-		Password: config.RedisPassword,
-		DB:       config.RedisDB,
-	})
-	return &RedisMetadataStore{client: rdb}
+func NewSQLiteMetadataStore(config Config) (*SQLiteMetadataStore, error) {
+	dbPath := config.SQLiteFile
+	if dbPath == "" {
+		dbPath = "metadata.db"
+	}
+
+	db, err := sql.Open("sqlite3", dbPath)
+	if err != nil {
+		return nil, err
+	}
+
+	// Create table if not exists
+	query := `
+	CREATE TABLE IF NOT EXISTS files (
+		id TEXT PRIMARY KEY,
+		data TEXT,
+		created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+	);
+	CREATE INDEX IF NOT EXISTS idx_created_at ON files(created_at DESC);
+	`
+	_, err = db.Exec(query)
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
+
+	return &SQLiteMetadataStore{db: db}, nil
 }
 
-func (s *RedisMetadataStore) Save(ctx context.Context, record FileRecord) error {
+func (s *SQLiteMetadataStore) Save(ctx context.Context, record FileRecord) error {
 	data, err := json.Marshal(record)
 	if err != nil {
 		return err
 	}
-	return s.client.Set(ctx, "file:"+record.ID, data, 0).Err()
+	_, err = s.db.ExecContext(ctx, "INSERT OR REPLACE INTO files (id, data, created_at) VALUES (?, ?, ?)", record.ID, string(data), record.UploadedAt)
+	return err
 }
 
-func (s *RedisMetadataStore) Get(ctx context.Context, id string) (FileRecord, error) {
-	val, err := s.client.Get(ctx, "file:"+id).Result()
+func (s *SQLiteMetadataStore) Get(ctx context.Context, id string) (FileRecord, error) {
+	var data string
+	err := s.db.QueryRowContext(ctx, "SELECT data FROM files WHERE id = ?", id).Scan(&data)
 	if err != nil {
+		if err == sql.ErrNoRows {
+			return FileRecord{}, ErrNotFound
+		}
 		return FileRecord{}, err
 	}
 	var record FileRecord
-	err = json.Unmarshal([]byte(val), &record)
+	err = json.Unmarshal([]byte(data), &record)
 	return record, err
 }
 
-func (s *RedisMetadataStore) Close() error {
-	return s.client.Close()
+func (s *SQLiteMetadataStore) List(ctx context.Context, limit, offset int) ([]FileRecord, error) {
+	rows, err := s.db.QueryContext(ctx, "SELECT data FROM files ORDER BY created_at DESC LIMIT ? OFFSET ?", limit, offset)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var records []FileRecord
+	for rows.Next() {
+		var data string
+		if err := rows.Scan(&data); err != nil {
+			return nil, err
+		}
+		var record FileRecord
+		if err := json.Unmarshal([]byte(data), &record); err != nil {
+			continue // Skip malformed records
+		}
+		records = append(records, record)
+	}
+	return records, rows.Err()
+}
+
+func (s *SQLiteMetadataStore) Close() error {
+	return s.db.Close()
 }
 
 // GoogleDriveStorage
@@ -493,7 +544,11 @@ func NewFileUploader(configPath string) (*FileUploader, error) {
 		return nil, err
 	}
 
-	metadata := NewRedisMetadataStore(config)
+	metadata, err := NewSQLiteMetadataStore(config)
+	if err != nil {
+		cancel()
+		return nil, fmt.Errorf("failed to init sqlite: %w", err)
+	}
 
 	fu := &FileUploader{
 		storage:    storage,
@@ -742,7 +797,7 @@ func (fu *FileUploader) handleFile(c *fiber.Ctx) error {
 		var err error
 		record, err = fu.metadata.Get(ctx, id)
 		if err != nil {
-			if err == redis.Nil {
+			if errors.Is(err, ErrNotFound) {
 				return c.Status(404).JSON(fiber.Map{"error": "File not found"})
 			}
 			return c.Status(500).JSON(fiber.Map{"error": "Metadata error"})
@@ -775,6 +830,36 @@ func (fu *FileUploader) handleFile(c *fiber.Ctx) error {
 	}
 
 	return c.Send(data)
+}
+
+func (fu *FileUploader) handleListFiles(c *fiber.Ctx) error {
+	limit := c.QueryInt("limit", 20)
+	offset := c.QueryInt("offset", 0)
+
+	if limit > 100 {
+		limit = 100
+	}
+
+	ctx, cancel := context.WithTimeout(fu.ctx, 10*time.Second)
+	defer cancel()
+
+	files, err := fu.metadata.List(ctx, limit, offset)
+	if err != nil {
+		return c.Status(500).JSON(fiber.Map{"error": "Failed to list files"})
+	}
+
+	// Filter sensitive info
+	safeFiles := make([]FileRecord, len(files))
+	for i, f := range files {
+		f.Password = ""
+		safeFiles[i] = f
+	}
+
+	return c.JSON(fiber.Map{
+		"files":  safeFiles,
+		"limit":  limit,
+		"offset": offset,
+	})
 }
 
 func (fu *FileUploader) handleQuota(c *fiber.Ctx) error {
@@ -847,6 +932,7 @@ func main() {
 	app.Post("/upload", uploader.handleUpload)
 	app.Get("/file/:id", uploader.handleFile)
 	app.Get("/quota", uploader.handleQuota)
+	app.Get("/files", uploader.handleListFiles)
     app.Get("/", func(c *fiber.Ctx) error {
     		return c.SendFile("./index.html")
     	})
